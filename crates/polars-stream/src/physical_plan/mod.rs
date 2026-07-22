@@ -867,7 +867,7 @@ fn disable_morsel_splits(
         *rc -= 1;
 
         if *rc != 0 {
-            return;
+            continue;
         }
 
         match &mut phys_sm.get_mut(key).unwrap().kind {
