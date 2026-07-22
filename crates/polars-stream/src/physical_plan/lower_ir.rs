@@ -209,10 +209,12 @@ pub fn lower_ir(
             let selectors = expr.clone();
 
             if selectors.iter().all(|e| {
-                matches!(
-                    expr_arena.get(e.node()),
-                    AExpr::Len | AExpr::Column(_) | AExpr::Eval { .. } | AExpr::StructField(_)
-                )
+                expr_arena.iter(e.node()).all(|(_, ae)| {
+                    matches!(
+                        ae,
+                        AExpr::Len | AExpr::Column(_) | AExpr::Eval { .. } | AExpr::StructField(_)
+                    )
+                })
             }) {
                 disable_morsel_split.get_or_insert(true);
             }
