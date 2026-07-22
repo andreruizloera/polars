@@ -844,16 +844,22 @@ fn split_multiplexers(roots: Vec<PhysNodeKey>, phys_sm: &mut SlotMap<PhysNodeKey
 }
 
 fn disable_morsel_splits(
-    key: PhysNodeKey,
+    roots: &[PhysNodeKey],
     phys_sm: &mut SlotMap<PhysNodeKey, PhysNode>,
     refcount: &mut SecondaryMap<PhysNodeKey, usize>,
     expr_arena: &Arena<AExpr>,
 ) {
-    visit_node_inputs_mut(vec![key], phys_sm, |i| {
+    for key in roots.iter().copied() {
+        *refcount.entry(key).unwrap().or_insert(0) += 1
+    }
+
+    visit_node_inputs_mut(roots.to_vec(), phys_sm, |i| {
         *refcount.entry(i.node).unwrap().or_insert(0) += 1;
     });
 
-    disable_morsel_splits_rec(key, phys_sm, refcount, expr_arena)
+    for key in roots.iter().copied() {
+        disable_morsel_splits_rec(key, phys_sm, refcount, expr_arena)
+    }
 }
 
 fn disable_morsel_splits_rec(
@@ -945,7 +951,7 @@ pub fn build_physical_plan(
     insert_multiplexers(vec![phys_root.node], phys_sm);
     split_multiplexers(vec![phys_root.node], phys_sm);
     disable_morsel_splits(
-        phys_root.node,
+        &[phys_root.node],
         phys_sm,
         &mut SecondaryMap::default(),
         expr_arena,
