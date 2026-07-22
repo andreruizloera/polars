@@ -843,6 +843,9 @@ fn split_multiplexers(roots: Vec<PhysNodeKey>, phys_sm: &mut SlotMap<PhysNodeKey
     });
 }
 
+/// Disable morsel splitting at sources that feed into pipelines that run slower
+/// if morsel splitting is done.
+/// E.g. `.lazy().select(<column names..>).collect()`.
 fn disable_morsel_splits(
     roots: &[PhysNodeKey],
     phys_sm: &mut SlotMap<PhysNodeKey, PhysNode>,
@@ -857,74 +860,69 @@ fn disable_morsel_splits(
         *refcount.entry(i.node).unwrap().or_insert(0) += 1;
     });
 
-    for key in roots.iter().copied() {
-        disable_morsel_splits_rec(key, phys_sm, refcount, expr_arena)
-    }
-}
+    let mut stack = roots.to_vec();
 
-fn disable_morsel_splits_rec(
-    key: PhysNodeKey,
-    phys_sm: &mut SlotMap<PhysNodeKey, PhysNode>,
-    refcount: &mut SecondaryMap<PhysNodeKey, usize>,
-    expr_arena: &Arena<AExpr>,
-) {
-    macro_rules! rec {
-        ($key:expr) => {{ disable_morsel_splits_rec($key, phys_sm, refcount, expr_arena) }};
-    }
+    while let Some(key) = stack.pop() {
+        let rc = refcount.get_mut(key).unwrap();
+        *rc -= 1;
 
-    let rc = refcount.get_mut(key).unwrap();
-    *rc -= 1;
-
-    if *rc != 0 {
-        return;
-    }
-
-    match &mut phys_sm.get_mut(key).unwrap().kind {
-        PhysNodeKind::SimpleProjection { input, .. } => {
-            rec!(input.node)
-        },
-        PhysNodeKind::Select {
-            input, selectors, ..
-        } => {
-            if selectors.iter().all(|e| {
-                expr_arena.iter(e.node()).all(|(_, ae)| {
-                    matches!(
-                        ae,
-                        AExpr::Len
-                            | AExpr::Column(_)
-                            | AExpr::Eval { .. }
-                            | AExpr::StructEval { .. }
-                            | AExpr::StructField(_)
-                    )
-                })
-            }) {
-                rec!(input.node)
-            }
-        },
-
-        PhysNodeKind::InMemorySink { input }
-        | PhysNodeKind::CallbackSink { input, .. }
-        | PhysNodeKind::Multiplexer { input }
-        | PhysNodeKind::FileSink { input, .. } => {
-            rec!(input.node)
-        },
-
-        PhysNodeKind::SinkMultiple { sinks } => {
-            for k in sinks.clone() {
-                rec!(k)
-            }
-        },
-
-        PhysNodeKind::InMemorySource {
-            disable_morsel_split,
-            ..
+        if *rc != 0 {
+            return;
         }
-        | PhysNodeKind::MultiScan {
-            disable_morsel_split,
-            ..
-        } => *disable_morsel_split = true,
 
-        _ => {},
+        match &mut phys_sm.get_mut(key).unwrap().kind {
+            PhysNodeKind::Select {
+                input, selectors, ..
+            } => {
+                if selectors.iter().all(|e| {
+                    expr_arena.iter(e.node()).all(|(_, ae)| {
+                        matches!(
+                            ae,
+                            AExpr::Len
+                                | AExpr::Column(_)
+                                | AExpr::Eval { .. }
+                                | AExpr::StructEval { .. }
+                                | AExpr::StructField(_)
+                        )
+                    })
+                }) {
+                    stack.push(input.node)
+                }
+            },
+
+            PhysNodeKind::SimpleProjection { input, .. }
+            | PhysNodeKind::InMemorySink { input }
+            | PhysNodeKind::CallbackSink { input, .. }
+            | PhysNodeKind::Multiplexer { input }
+            | PhysNodeKind::FileSink { input, .. }
+            | PhysNodeKind::InMemoryMap { input, .. } => stack.push(input.node),
+
+            PhysNodeKind::InMemoryJoin {
+                input_left,
+                input_right,
+                ..
+            } => {
+                stack.push(input_left.node);
+                stack.push(input_right.node);
+            },
+
+            PhysNodeKind::UnorderedUnion { inputs }
+            | PhysNodeKind::OrderedUnion { inputs }
+            | PhysNodeKind::Zip { inputs, .. } => stack.extend(inputs.iter().map(|ps| ps.node)),
+
+            PhysNodeKind::SinkMultiple { sinks } => stack.extend_from_slice(sinks),
+
+            PhysNodeKind::InMemorySource {
+                disable_morsel_split,
+                ..
+            }
+            | PhysNodeKind::MultiScan {
+                disable_morsel_split,
+                ..
+            } => *disable_morsel_split = true,
+
+            _ => {},
+        }
     }
 }
 
