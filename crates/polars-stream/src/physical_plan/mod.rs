@@ -27,7 +27,9 @@ use polars_plan::dsl::{
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
-use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR};
+use polars_plan::plans::{
+    AExpr, ArenaExprIter as _, DataFrameUdf, DynamicPred, FunctionArgMap, IR,
+};
 
 mod fmt;
 mod io;
@@ -841,6 +843,85 @@ fn split_multiplexers(roots: Vec<PhysNodeKey>, phys_sm: &mut SlotMap<PhysNodeKey
     });
 }
 
+fn disable_morsel_splits(
+    key: PhysNodeKey,
+    phys_sm: &mut SlotMap<PhysNodeKey, PhysNode>,
+    refcount: &mut SecondaryMap<PhysNodeKey, usize>,
+    expr_arena: &Arena<AExpr>,
+) {
+    visit_node_inputs_mut(vec![key], phys_sm, |i| {
+        *refcount.entry(i.node).unwrap().or_insert(0) += 1;
+    });
+
+    disable_morsel_splits_rec(key, phys_sm, refcount, expr_arena)
+}
+
+fn disable_morsel_splits_rec(
+    key: PhysNodeKey,
+    phys_sm: &mut SlotMap<PhysNodeKey, PhysNode>,
+    refcount: &mut SecondaryMap<PhysNodeKey, usize>,
+    expr_arena: &Arena<AExpr>,
+) {
+    macro_rules! rec {
+        ($key:expr) => {{ disable_morsel_splits_rec($key, phys_sm, refcount, expr_arena) }};
+    }
+
+    let rc = refcount.get_mut(key).unwrap();
+    *rc -= 1;
+
+    if *rc != 0 {
+        return;
+    }
+
+    match &mut phys_sm.get_mut(key).unwrap().kind {
+        PhysNodeKind::SimpleProjection { input, .. } => {
+            rec!(input.node)
+        },
+        PhysNodeKind::Select {
+            input, selectors, ..
+        } => {
+            if selectors.iter().all(|e| {
+                expr_arena.iter(e.node()).all(|(_, ae)| {
+                    matches!(
+                        ae,
+                        AExpr::Len
+                            | AExpr::Column(_)
+                            | AExpr::Eval { .. }
+                            | AExpr::StructEval { .. }
+                            | AExpr::StructField(_)
+                    )
+                })
+            }) {
+                rec!(input.node)
+            }
+        },
+
+        PhysNodeKind::InMemorySink { input }
+        | PhysNodeKind::CallbackSink { input, .. }
+        | PhysNodeKind::Multiplexer { input }
+        | PhysNodeKind::FileSink { input, .. } => {
+            rec!(input.node)
+        },
+
+        PhysNodeKind::SinkMultiple { sinks } => {
+            for k in sinks.clone() {
+                rec!(k)
+            }
+        },
+
+        PhysNodeKind::InMemorySource {
+            disable_morsel_split,
+            ..
+        }
+        | PhysNodeKind::MultiScan {
+            disable_morsel_split,
+            ..
+        } => *disable_morsel_split = true,
+
+        _ => {},
+    }
+}
+
 pub fn build_physical_plan(
     root: Node,
     ir_arena: &mut Arena<IR>,
@@ -860,9 +941,14 @@ pub fn build_physical_plan(
         &mut expr_cache,
         &mut cache_nodes,
         ctx,
-        None,
     )?;
     insert_multiplexers(vec![phys_root.node], phys_sm);
     split_multiplexers(vec![phys_root.node], phys_sm);
+    disable_morsel_splits(
+        phys_root.node,
+        phys_sm,
+        &mut SecondaryMap::default(),
+        expr_arena,
+    );
     Ok(phys_root.node)
 }
