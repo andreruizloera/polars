@@ -845,7 +845,7 @@ fn split_multiplexers(roots: Vec<PhysNodeKey>, phys_sm: &mut SlotMap<PhysNodeKey
 
 /// Disable morsel splitting at sources that feed into pipelines that run slower
 /// if morsel splitting is done.
-/// E.g. `.lazy().select(<column names..>).collect()`.
+/// E.g. `.lazy().select('a', 'b').collect()`.
 fn disable_morsel_splits(
     roots: &[PhysNodeKey],
     phys_sm: &mut SlotMap<PhysNodeKey, PhysNode>,
