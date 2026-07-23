@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import sys
 from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -12,6 +11,7 @@ from polars.datatypes import dtype_to_ffiname
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import CodeType
     from typing import ParamSpec
 
     from polars import Series
@@ -118,30 +118,34 @@ def _is_empty_method(func: SeriesMethod) -> bool:
     - only has a docstring (body is empty)
     - has no docstring and just contains 'pass' (or equivalent)
     """
-    fc = func.__code__
-    return (fc.co_code in _EMPTY_BYTECODE) and (
-        (len(fc.co_consts) == 2 and fc.co_consts[1] is None)
-        # account for optimized-out docstrings (eg: running 'python -OO')
-        or (sys.flags.optimize == 2 and fc.co_consts == (None,))
-    )
+    return func.__code__ in _EMPTY_BYTECODE
 
 
 class _EmptyBytecodeHelper:
     def __init__(self) -> None:
-        # generate bytecode for empty functions with/without a docstring
+        # generate fingerprints of empty functions with/without a docstring
         def _empty_with_docstring() -> None:
             """"""  # noqa: D419
 
         def _empty_without_docstring() -> None:
             pass
 
-        self.empty_bytecode = (
-            _empty_with_docstring.__code__.co_code,
-            _empty_without_docstring.__code__.co_code,
-        )
+        self._empty_fingerprints = {
+            self._fingerprint(f.__code__)
+            for f in (_empty_with_docstring, _empty_without_docstring)
+        }
 
-    def __contains__(self, item: bytes) -> bool:
-        return item in self.empty_bytecode
+    @staticmethod
+    def _fingerprint(code: CodeType) -> tuple[bytes, tuple[Any, ...]]:
+        # normalize docstrings (string constants) so that any docstring matches;
+        # the exact `co_consts` layout varies with the Python version (e.g. the
+        # implicit `None` is no longer included on Python >= 3.15) and with the
+        # optimization level (docstrings are stripped under 'python -OO')
+        consts = tuple(str if isinstance(c, str) else c for c in code.co_consts)
+        return (code.co_code, consts)
+
+    def __contains__(self, code: CodeType) -> bool:
+        return self._fingerprint(code) in self._empty_fingerprints
 
 
 _EMPTY_BYTECODE = _EmptyBytecodeHelper()
